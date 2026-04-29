@@ -5,23 +5,99 @@
 ## 架构
 
 ```
-客户端 → HAProxy(:9000) TCP L4 负载均衡 (PROXY Protocol)
-              ├→ Nginx1(:18080) L7 反向代理
-              │     ├→ App1(:18081) Spring Boot
-              │     └→ App2(:18082) Spring Boot
-              └→ Nginx2(:28080) L7 反向代理
-                    ├→ App1(:18081)
-                    └→ App2(:18082)
+                          Docker Bridge Network
+                    ┌──────────────────────────────────────────┐
+                    │                                          │
+  客户端             │  ┌──────────┐    PROXY Protocol          │
+  (Real IP)         │  │          │  ┌──────────────────────┐   │
+     │              │  │ HAProxy  │  │                      │   │
+     │  TCP :9000   │  │  :9000   ├──┤ nginx1 :8080         │   │
+     └──────────────┼─►│          │  │  X-Real-IP           │   │
+                    │  │          │  │  X-Forwarded-For     │   │
+                    │  └──────────┘  └──────┬───────┬───────┘   │
+                    │                       │       │           │
+                    │                       │       │           │
+                    │  ┌──────────┐          │       │           │
+                    │  │          │  PROXY   │       │           │
+                    │  │ HAProxy  │  Protocol│       │           │
+                    │  │  :9000   ├──────────┘       │           │
+                    │  │          │  ┌────────────────┘           │
+                    │  └──────────┘  │                            │
+                    │                ▼                            │
+                    │  ┌──────────────────────┐                  │
+                    │  │ nginx2 :8080         │                  │
+                    │  │  X-Real-IP           │                  │
+                    │  │  X-Forwarded-For     │                  │
+                    │  └──────────┬───────────┘                  │
+                    │             │                              │
+                    │             ▼                              │
+                    │  ┌──────────────────────┐                  │
+                    │  │  Spring Boot Apps    │                  │
+                    │  │  app1 :8081          │                  │
+                    │  │  app2 :8081          │                  │
+                    │  └──────────────────────┘                  │
+                    └──────────────────────────────────────────┘
 ```
 
-所有容器使用 `network_mode: host`，确保客户端真实 IP 在全链路透传，避免 Docker 网桥 NAT 导致 IP 丢失。
+> 所有容器通过 Docker Bridge 网络内部通信，仅 HAProxy 的 9000 端口对外暴露。
+
+## 完整请求流程
+
+```
+客户端                  HAProxy                Nginx                  Spring Boot
+(192.168.1.49)        (:9000)               (:8080)                 (:8081)
+     │                   │                      │                       │
+     │  ① TCP 连接       │                      │                       │
+     │  源IP=192.168.1.49│                      │                       │
+     │──────────────────►│                      │                       │
+     │                   │                      │                       │
+     │                   │  ② TCP 连接           │                       │
+     │                   │  + PROXY Protocol     │                       │
+     │                   │  (注入真实IP到连接头)    │                       │
+     │                   │─────────────────────►│                       │
+     │                   │                      │                       │
+     │                   │                      │  解析 PROXY Protocol  │
+     │                   │                      │  $proxy_protocol_addr │
+     │                   │                      │  = 192.168.1.49      │
+     │                   │                      │                       │
+     │                   │                      │  ③ HTTP 请求           │
+     │                   │                      │  Header:              │
+     │                   │                      │   X-Real-IP:          │
+     │                   │                      │     192.168.1.49      │
+     │                   │                      │   X-Forwarded-For:    │
+     │                   │                      │     192.168.1.49      │
+     │                   │                      │──────────────────────►│
+     │                   │                      │                       │
+     │                   │                      │                       │  ④ 读取 Header
+     │                   │                      │                       │  返回 JSON 给客户端
+     │◄────────────────────────────────────────────────────────────────│
+     │                                                                       │
+     ▼                                                                       │
+{
+  "X-Forwarded-For": "192.168.1.49",    ◄─ Nginx 从 $proxy_protocol_addr 写入
+  "X-Real-IP": "192.168.1.49",         ◄─ Nginx 从 $proxy_protocol_addr 写入
+  "Proxy-Client-IP": "",                ◄─ 未设置，为空
+  "WL-Proxy-Client-IP": "",             ◄─ 未设置，为空
+  "RemoteAddr": "172.x.x.x"            ◄─ Docker Bridge 网络中 Nginx 容器 IP
+}
+```
+
+### IP 透传关键点
+
+| 变量 | 值 | 说明 |
+|------|------|------|
+| `X-Real-IP` | 客户端真实 IP | Nginx 通过 `$proxy_protocol_addr` 获取，写入 HTTP Header |
+| `X-Forwarded-For` | 客户端真实 IP | 同上，标准代理 IP 链 Header |
+| `RemoteAddr` | Nginx 容器 IP | TCP 层连接来源，在 Bridge 网络下为 Nginx 容器地址，非客户端 IP |
+
+> 生产环境中应使用 `X-Real-IP` 或 `X-Forwarded-For` 获取客户端真实 IP，而非依赖 `RemoteAddr`。
 
 ## 技术栈
 
 - **Java 17** + **Spring Boot 3.2.5**
 - **HAProxy 2.8** — TCP 四层负载均衡，通过 PROXY Protocol 传递客户端真实 IP
 - **Nginx** — 七层反向代理，解析 PROXY Protocol 后通过 HTTP Header 转发真实 IP
-- **Docker Compose** — 5 个容器的编排管理
+- **Docker Compose** — Bridge 网络，5 个容器编排，仅暴露 9000 端口
 
 ## API
 
@@ -37,7 +113,7 @@ GET /api/ip
   "X-Real-IP": "192.168.1.49",
   "Proxy-Client-IP": "",
   "WL-Proxy-Client-IP": "",
-  "RemoteAddr": "127.0.0.1"
+  "RemoteAddr": "172.18.0.4"
 }
 ```
 
