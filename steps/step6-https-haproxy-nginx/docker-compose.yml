@@ -1,0 +1,77 @@
+# Step 6：HTTPS 完整链路 —— HAProxy(四层透传) + Nginx(TLS 终止)
+# 先运行 steps/tls/gen-cert.sh 生成自签名证书
+# healthcheck 级联：App 就绪 → Nginx 启动并就绪 → HAProxy 启动
+services:
+  haproxy:
+    image: haproxy:2.8-alpine
+    ports:
+      - "9444:443"
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      nginx1:
+        condition: service_healthy
+      nginx2:
+        condition: service_healthy
+
+  nginx1:
+    image: nginx:alpine
+    volumes:
+      - ./nginx-ssl.conf:/etc/nginx/conf.d/default.conf:ro
+      - ../tls/certs:/etc/nginx/certs:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8081/"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      app1:
+        condition: service_healthy
+      app2:
+        condition: service_healthy
+
+  nginx2:
+    image: nginx:alpine
+    volumes:
+      - ./nginx-ssl.conf:/etc/nginx/conf.d/default.conf:ro
+      - ../tls/certs:/etc/nginx/certs:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8081/"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      app1:
+        condition: service_healthy
+      app2:
+        condition: service_healthy
+
+  app1:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ipback-app:latest
+    environment:
+      - APP_NAME=app1
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+  app2:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ipback-app:latest
+    environment:
+      - APP_NAME=app2
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 20s

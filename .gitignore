@@ -5,3 +5,6 @@ target/
 .idea/
 *.iml
 .DS_Store
+
+# 本地生成的自签名 TLS 证书（用 steps/tls/gen-cert.sh 重新生成）
+steps/tls/certs/

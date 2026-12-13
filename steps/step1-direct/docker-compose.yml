@@ -1,0 +1,33 @@
+# Step 1：浏览器直接调用后端服务（不经过任何代理）
+services:
+  app1:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ipback-app:latest
+    environment:
+      - APP_NAME=app1
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+  app2:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ipback-app:latest
+    environment:
+      - APP_NAME=app2
+    ports:
+      - "8082:8081"
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 20s

@@ -1,0 +1,7 @@
+# 排除与镜像构建无关的大目录/文件，减小 build context
+.git
+.gitignore
+.dockerignore
+CLAUDE.md
+README.md
+steps/

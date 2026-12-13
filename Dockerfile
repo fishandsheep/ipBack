@@ -1,4 +1,6 @@
 FROM eclipse-temurin:17-jre-alpine
+# curl 供 compose healthcheck 使用
+RUN apk add --no-cache curl
 WORKDIR /app
 COPY target/ip-back-0.0.1-SNAPSHOT.jar app.jar
 EXPOSE 8081
