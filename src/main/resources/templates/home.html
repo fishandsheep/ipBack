@@ -19,23 +19,50 @@
     <p class="hero-label" id="hero-label">{{H1}}</p>
     <div class="ip-row">
       <code class="ip" id="client-ip">{{IP}}</code>
-      <button class="copy" id="copy" type="button" data-copy="{{IP}}">{{COPY_LABEL}}</button>
+      <div class="hero-actions">
+        <button class="copy" id="copy" type="button" data-copy="{{IP}}" data-copied="{{COPIED_LABEL}}">{{COPY_LABEL}}</button>
+        <a class="btn-ghost" href="/api/ip">{{COPY_JSON_LABEL}}</a>
+      </div>
     </div>
+    <div class="meta-pills">{{META_PILLS}}</div>
     <p class="source">{{SOURCE_LABEL}}: {{SOURCE}}</p>
     {{SPOOF_BANNER}}
   </section>
 
   <section class="chain">
     <h2>{{CHAIN_TITLE}}</h2>
-    <table>
-      <thead>
-        <tr><th class="num">#</th><th>IP</th><th>{{TRUST_TH}}</th><th>{{VIA_TH}}</th><th></th></tr>
-      </thead>
-      <tbody>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th class="num">#</th><th>IP</th><th>{{TRUST_TH}}</th><th>{{VIA_TH}}</th><th></th></tr>
+        </thead>
+        <tbody>
 {{HOP_ROWS}}
-      </tbody>
-    </table>
+        </tbody>
+      </table>
+    </div>
     {{NOTES_BLOCK}}
+  </section>
+
+  <section class="cli">
+    <h2>{{CLI_TITLE}}</h2>
+    <div class="cmd-list">
+      <div class="cmd-row">
+        <span class="cmd-label">{{CLI_PLAIN}}</span>
+        <code class="cmd" data-cmd-template="curl -s {origin}/ip">curl -s http://localhost:8080/ip</code>
+        <button class="copy-sm" type="button" data-copy-cmd="true" data-copied="{{COPIED_LABEL}}">{{COPY_LABEL}}</button>
+      </div>
+      <div class="cmd-row">
+        <span class="cmd-label">{{CLI_JSON}}</span>
+        <code class="cmd" data-cmd-template="curl -s {origin}/api/ip">curl -s http://localhost:8080/api/ip</code>
+        <button class="copy-sm" type="button" data-copy-cmd="true" data-copied="{{COPIED_LABEL}}">{{COPY_LABEL}}</button>
+      </div>
+      <div class="cmd-row">
+        <span class="cmd-label">{{CLI_SPOOF}}</span>
+        <code class="cmd" data-cmd-template="curl -s -H &quot;X-Forwarded-For: 6.6.6.6&quot; {origin}/api/ip">curl -s -H "X-Forwarded-For: 6.6.6.6" http://localhost:8080/api/ip</code>
+        <button class="copy-sm" type="button" data-copy-cmd="true" data-copied="{{COPIED_LABEL}}">{{COPY_LABEL}}</button>
+      </div>
+    </div>
   </section>
 
   <section class="raw">
@@ -49,10 +76,11 @@
 
   <footer>
     <p>{{SERVED_BY_LABEL}}: <code>{{SERVED_BY}}</code> · {{TRUSTED_LABEL}}: <code>{{TRUSTED_PROXIES}}</code></p>
-    <p class="links"><a href="/ip">/ip</a><span>·</span><a href="/api/ip">/api/ip</a><span>·</span><a href="/?lang={{LANG_TOGGLE_TARGET}}">{{LANG_TOGGLE_TARGET_LABEL}}</a></p>
+    <p class="links"><a href="/ip">/ip</a><span>·</span><a href="/api/ip">/api/ip</a><span>·</span><a href="/healthz">/healthz</a><span>·</span><a href="/?lang={{LANG_TOGGLE_TARGET}}">{{LANG_TOGGLE_TARGET_LABEL}}</a></p>
     <p class="tagline">{{TAGLINE}}</p>
   </footer>
 </main>
+<span class="sr-only" id="copy-status" role="status" aria-live="polite"></span>
 <script src="/assets/app.js" defer></script>
 </body>
 </html>

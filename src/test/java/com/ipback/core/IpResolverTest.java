@@ -3,6 +3,7 @@ package com.ipback.core;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IpResolverTest {
 
@@ -17,19 +18,23 @@ class IpResolverTest {
     void directConnectionClientIsRemoteAddr() {
         ChainResult r = privateResolver.resolve("203.0.113.7", null, null);
         assertThat(r.clientIp()).isEqualTo("203.0.113.7");
+        assertThat(r.ipVersion()).isEqualTo(4);
+        assertThat(r.ipScope()).isEqualTo("documentation");
+        assertThat(r.scheme()).isEqualTo("http");
         assertThat(r.kind()).isEqualTo(SourceKind.REMOTE_ADDR);
         assertThat(r.hops()).hasSize(1);
         assertThat(r.hops().get(0).trusted()).isFalse();
         assertThat(r.clientSuppliedForwardedFor()).isFalse();
+        assertThat(r.ignoredEntries()).isEmpty();
     }
 
     @Test
     void xffFromUntrustedPeerIsIgnoredEntirely() {
-        // 客户端直连 App 并自带 XFF（没有任何可信代理背书）
         ChainResult r = privateResolver.resolve("203.0.113.7", "6.6.6.6, 7.7.7.7", null);
         assertThat(r.clientIp()).isEqualTo("203.0.113.7");
         assertThat(r.kind()).isEqualTo(SourceKind.PEER_UNTRUSTED);
         assertThat(r.clientSuppliedForwardedFor()).isTrue();
+        assertThat(r.ignoredEntries()).containsExactly("6.6.6.6", "7.7.7.7");
         assertThat(r.hops()).hasSize(1);
     }
 
@@ -49,6 +54,7 @@ class IpResolverTest {
         ChainResult r = privateResolver.resolve("203.0.113.7", null, "1.2.3.4");
         assertThat(r.clientIp()).isEqualTo("203.0.113.7");
         assertThat(r.kind()).isEqualTo(SourceKind.REMOTE_ADDR);
+        assertThat(r.notes()).anyMatch(n -> n.contains("X-Real-IP ignored"));
     }
 
     @Test
@@ -58,11 +64,10 @@ class IpResolverTest {
         assertThat(r.notes()).anyMatch(n -> n.contains("X-Real-IP"));
     }
 
-    // ---- 单层代理（Nginx 覆写 XFF —— 本项目实验的形态） ----
+    // ---- 单层代理 ----
 
     @Test
     void singleProxyOverwritingXff() {
-        // Nginx 把 XFF 覆写为真实客户端（步骤 3/4/6 的做法）
         ChainResult r = privateResolver.resolve("172.18.0.5", "203.0.113.7", null);
         assertThat(r.clientIp()).isEqualTo("203.0.113.7");
         assertThat(r.kind()).isEqualTo(SourceKind.XFF);
@@ -73,44 +78,51 @@ class IpResolverTest {
         assertThat(r.clientSuppliedForwardedFor()).isFalse();
     }
 
-    // ---- 多层代理（标准「逐跳追加」形态） ----
+    @Test
+    void singleProxyDiscrepancyBetweenXffAndRealIpIsNoted() {
+        ChainResult r = privateResolver.resolve("172.18.0.5", "203.0.113.7", "198.51.100.1");
+        assertThat(r.clientIp()).isEqualTo("203.0.113.7");
+        assertThat(r.notes()).anyMatch(n -> n.contains("X-Real-IP (198.51.100.1) disagrees"));
+    }
+
+    // ---- 多层代理 ----
 
     @Test
     void multiHopAppendChain() {
         // C(公网) → A(私网) → B(私网) → App；XFF = [C, A]
-        ChainResult r = privateResolver.resolve("172.18.0.5", "203.0.113.7, 172.18.0.9", null);
+        ChainResult r = privateResolver.resolve("172.18.0.5", "203.0.113.7, 172.18.0.9", "172.18.0.9");
         assertThat(r.clientIp()).isEqualTo("203.0.113.7");
         assertThat(r.hops()).extracting(Hop::ip)
                 .containsExactly("172.18.0.5", "172.18.0.9", "203.0.113.7");
         assertThat(r.clientSuppliedForwardedFor()).isFalse();
+        // 多跳场景中 X-Real-IP 是上一跳代理，不误报冲突
+        assertThat(r.notes()).noneMatch(n -> n.contains("disagrees"));
     }
 
     // ---- 伪造 ----
 
     @Test
     void spoofedLeftmostEntryIgnoredAndFlagged() {
-        // 客户端发送 XFF: 6.6.6.6；Nginx 追加真实地址 → [6.6.6.6, 203.0.113.7]
         ChainResult r = privateResolver.resolve("172.18.0.5", "6.6.6.6, 203.0.113.7", null);
         assertThat(r.clientIp()).isEqualTo("203.0.113.7");
         assertThat(r.clientSuppliedForwardedFor()).isTrue();
+        assertThat(r.ignoredEntries()).containsExactly("6.6.6.6");
         assertThat(r.notes()).anyMatch(n -> n.contains("1 entry"));
     }
 
     @Test
     void spoofSucceedsFromTrustedNetwork_documentedWeakness() {
-        // 已知且已记录的弱点：真实客户端在「私网可信」范围内、又伪造 XFF 时，
-        // 走链会越过真实客户端继续向左，取到伪造值。显式网段（生产推荐）不受影响
-        //（见 explicitProxyTrustStopsAtRealClient）。
         ChainResult r = privateResolver.resolve("172.18.0.5", "6.6.6.6, 192.168.1.50", null);
         assertThat(r.clientIp()).isEqualTo("6.6.6.6");
     }
 
     @Test
     void explicitProxyTrustStopsAtRealClient() {
-        // 同样的链路，显式信任只有 172.18.0.0/16：192.168.1.50 不可信 → 停在真实客户端
         ChainResult r = explicitResolver.resolve("172.18.0.5", "6.6.6.6, 192.168.1.50", null);
         assertThat(r.clientIp()).isEqualTo("192.168.1.50");
+        assertThat(r.ipScope()).isEqualTo("private");
         assertThat(r.clientSuppliedForwardedFor()).isTrue();
+        assertThat(r.ignoredEntries()).containsExactly("6.6.6.6");
     }
 
     @Test
@@ -120,23 +132,145 @@ class IpResolverTest {
         assertThat(r.kind()).isEqualTo(SourceKind.XFF_ALL_TRUSTED);
     }
 
-    // ---- 异常输入 ----
+    // ---- RFC 7239 Forwarded ----
+
+    @Test
+    void rfc7239ForwardedResolvesMultiHopAndProto() {
+        ChainResult r = privateResolver.resolve(new IpResolver.RequestEvidence(
+                "172.18.0.5",
+                null,
+                "for=6.6.6.6, for=\"[2001:db8::1]:4711\";proto=https, for=172.18.0.9;proto=https",
+                null,
+                null,
+                "http"));
+        assertThat(r.clientIp()).isEqualTo("2001:db8::1");
+        assertThat(r.ipVersion()).isEqualTo(6);
+        assertThat(r.scheme()).isEqualTo("https");
+        assertThat(r.kind()).isEqualTo(SourceKind.FORWARDED);
+        assertThat(r.clientSuppliedForwardedFor()).isTrue();
+        assertThat(r.ignoredEntries()).containsExactly("6.6.6.6");
+        assertThat(r.hops()).extracting(Hop::via)
+                .containsExactly("RemoteAddr", "Forwarded", "Forwarded");
+    }
+
+    @Test
+    void rfc7239ObfuscatedNodeTruncatesChain() {
+        ChainResult r = privateResolver.resolve(new IpResolver.RequestEvidence(
+                "172.18.0.5", null, "for=203.0.113.7, for=_hidden, for=172.18.0.9", null, null, "http"));
+        assertThat(r.clientIp()).isEqualTo("172.18.0.9");
+        assertThat(r.kind()).isEqualTo(SourceKind.FORWARDED_TRUNCATED);
+        assertThat(r.clientSuppliedForwardedFor()).isTrue();
+        assertThat(r.ignoredEntries()).containsExactly("203.0.113.7", "_hidden");
+        assertThat(r.notes()).anyMatch(n -> n.contains("obfuscated/unknown"));
+    }
+
+    @Test
+    void autoModePreventsForwardedHeaderSmugglingWhenXffPresent() {
+        // Nginx 只写 XFF 不剥离 Forwarded；攻击者注入 Forwarded: for=6.6.6.6 → XFF 胜出且告警
+        ChainResult r = explicitResolver.resolve(new IpResolver.RequestEvidence(
+                "172.18.0.5", "203.0.113.7", "for=6.6.6.6", null, null, "http"));
+        assertThat(r.clientIp()).isEqualTo("203.0.113.7");
+        assertThat(r.kind()).isEqualTo(SourceKind.XFF);
+        assertThat(r.notes()).anyMatch(n -> n.contains("Both X-Forwarded-For and Forwarded"));
+    }
+
+    @Test
+    void forwardedModePrefersForwardedOverXff() {
+        IpResolver rfcResolver = new IpResolver(
+                TrustedProxies.parse("172.18.0.0/16"), ForwardingHeaderMode.FORWARDED);
+        ChainResult r = rfcResolver.resolve(new IpResolver.RequestEvidence(
+                "172.18.0.5", "6.6.6.6", "for=203.0.113.7;proto=https", null, null, "http"));
+        assertThat(r.clientIp()).isEqualTo("203.0.113.7");
+        assertThat(r.kind()).isEqualTo(SourceKind.FORWARDED);
+        assertThat(r.scheme()).isEqualTo("https");
+        assertThat(r.notes()).anyMatch(n -> n.contains("Both Forwarded and X-Forwarded-For"));
+    }
+
+    @Test
+    void xffOnlyModeIgnoresForwardedHeader() {
+        IpResolver xffOnly = new IpResolver(
+                TrustedProxies.parse("172.18.0.0/16"), ForwardingHeaderMode.XFF);
+        ChainResult r = xffOnly.resolve(new IpResolver.RequestEvidence(
+                "172.18.0.5", null, "for=6.6.6.6", null, null, "http"));
+        assertThat(r.clientIp()).isEqualTo("172.18.0.5");
+        assertThat(r.kind()).isEqualTo(SourceKind.REMOTE_ADDR);
+        assertThat(r.notes()).anyMatch(n -> n.contains("Forwarded header ignored"));
+    }
+
+    @Test
+    void invalidForwardingHeaderModeFailsFast() {
+        assertThatThrownBy(() -> ForwardingHeaderMode.parse("bogus"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    // ---- Scheme 安全验证 ----
+
+    @Test
+    void forwardedProtoTrustedOnlyFromTrustedPeer() {
+        ChainResult trustedRes = explicitResolver.resolve(new IpResolver.RequestEvidence(
+                "172.18.0.5", "203.0.113.7", null, null, "https", "http"));
+        assertThat(trustedRes.scheme()).isEqualTo("https");
+
+        ChainResult untrustedRes = explicitResolver.resolve(new IpResolver.RequestEvidence(
+                "203.0.113.7", null, null, null, "https", "http"));
+        assertThat(untrustedRes.scheme()).isEqualTo("http");
+        assertThat(untrustedRes.notes()).anyMatch(n -> n.contains("X-Forwarded-Proto"));
+    }
+
+    @Test
+    void invalidForwardedProtoIsIgnoredAndNoted() {
+        ChainResult r = explicitResolver.resolve(new IpResolver.RequestEvidence(
+                "172.18.0.5", "203.0.113.7", null, null, "javascript", "http"));
+        assertThat(r.scheme()).isEqualTo("http");
+        assertThat(r.notes()).anyMatch(n -> n.contains("X-Forwarded-Proto value is invalid"));
+    }
+
+    // ---- 异常输入与安全边界 ----
 
     @Test
     void garbageEntriesOnTheLeftAreFlagged() {
         ChainResult r = privateResolver.resolve("172.18.0.5", "unknown, 203.0.113.7", null);
         assertThat(r.clientIp()).isEqualTo("203.0.113.7");
         assertThat(r.clientSuppliedForwardedFor()).isTrue();
+        assertThat(r.ignoredEntries()).containsExactly("unknown");
     }
 
     @Test
     void garbageEntryEncounteredDuringWalkTruncatesChain() {
-        // 可信代理之间转发了一个无法解析的条目 → 链路截断在最后一个可验证跳
         ChainResult r = privateResolver.resolve("172.18.0.5", "203.0.113.7, garbage, 172.18.0.9", null);
         assertThat(r.clientIp()).isEqualTo("172.18.0.9");
         assertThat(r.kind()).isEqualTo(SourceKind.XFF_TRUNCATED);
         assertThat(r.notes()).anyMatch(n -> n.contains("garbage"));
         assertThat(r.clientSuppliedForwardedFor()).isTrue();
+        assertThat(r.ignoredEntries()).containsExactly("203.0.113.7", "garbage");
+    }
+
+    @Test
+    void emptyMiddleXffEntryTruncatesChain() {
+        ChainResult r = privateResolver.resolve("172.18.0.5", "203.0.113.7, , 172.18.0.9", null);
+        assertThat(r.clientIp()).isEqualTo("172.18.0.9");
+        assertThat(r.kind()).isEqualTo(SourceKind.XFF_TRUNCATED);
+        assertThat(r.notes()).anyMatch(n -> n.contains("<empty>"));
+    }
+
+    @Test
+    void invalidPortOrBracketSuffixRejected() {
+        ChainResult badV4 = privateResolver.resolve("172.18.0.5", "203.0.113.7:notaport", null);
+        assertThat(badV4.kind()).isEqualTo(SourceKind.XFF_TRUNCATED);
+        assertThat(badV4.clientIp()).isEqualTo("172.18.0.5");
+
+        ChainResult badV6 = privateResolver.resolve("172.18.0.5", "[2001:db8::1]garbage", null);
+        assertThat(badV6.kind()).isEqualTo(SourceKind.XFF_TRUNCATED);
+        assertThat(badV6.clientIp()).isEqualTo("172.18.0.5");
+    }
+
+    @Test
+    void oversizedGarbageSnippetIsBounded() {
+        String huge = "A".repeat(2000);
+        ChainResult r = privateResolver.resolve("172.18.0.5", huge, null);
+        assertThat(r.kind()).isEqualTo(SourceKind.XFF_TRUNCATED);
+        assertThat(r.notes().get(0).length()).isLessThan(200);
+        assertThat(r.ignoredEntries().get(0).length()).isLessThan(120);
     }
 
     @Test
@@ -152,12 +286,14 @@ class IpResolverTest {
     void ipv6ClientThroughProxy() {
         ChainResult r = privateResolver.resolve("172.18.0.5", "2001:db8::1", null);
         assertThat(r.clientIp()).isEqualTo("2001:db8::1");
+        assertThat(r.ipVersion()).isEqualTo(6);
     }
 
     @Test
     void ipv4MappedEntryNormalized() {
         ChainResult r = privateResolver.resolve("172.18.0.5", "::ffff:203.0.113.7", null);
         assertThat(r.clientIp()).isEqualTo("203.0.113.7");
+        assertThat(r.ipVersion()).isEqualTo(4);
     }
 
     @Test

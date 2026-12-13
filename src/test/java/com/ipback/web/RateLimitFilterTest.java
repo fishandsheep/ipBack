@@ -29,7 +29,7 @@ class RateLimitFilterTest {
     }
 
     @Test
-    void rejectsWhenExhausted() throws ServletException, IOException {
+    void rejectsWhenExhaustedAndSetsRateLimitHeaders() throws ServletException, IOException {
         RateLimiter limiter = new RateLimiter(2, fixedClock());
         RateLimitFilter filter = new RateLimitFilter(limiter, resolver);
 
@@ -37,26 +37,44 @@ class RateLimitFilterTest {
         MockHttpServletResponse ok2 = pass(filter, "/ip");
         assertThat(ok1.getStatus()).isEqualTo(200);
         assertThat(ok1.getHeader("X-RateLimit-Limit")).isEqualTo("2");
+        assertThat(ok1.getHeader("X-RateLimit-Remaining")).isEqualTo("1");
+        assertThat(ok1.getHeader("X-RateLimit-Reset")).isNotBlank();
         assertThat(ok2.getHeader("X-RateLimit-Remaining")).isEqualTo("0");
 
         MockHttpServletResponse rejected = pass(filter, "/ip");
         assertThat(rejected.getStatus()).isEqualTo(429);
-        assertThat(rejected.getHeader("Retry-After")).isEqualTo("60");
+        assertThat(rejected.getHeader("Retry-After")).isEqualTo("30");
         assertThat(rejected.getHeader("X-RateLimit-Remaining")).isEqualTo("0");
         assertThat(rejected.getContentAsString()).contains("429").contains("2/minute");
         assertThat(rejected.getContentType()).contains("text/plain");
     }
 
     @Test
-    void staticAssetsAndErrorAreNotLimited() throws ServletException, IOException {
+    void apiEndpointReturnsJsonOn429() throws ServletException, IOException {
+        RateLimiter limiter = new RateLimiter(1, fixedClock());
+        RateLimitFilter filter = new RateLimitFilter(limiter, resolver);
+
+        pass(filter, "/api/ip");
+        MockHttpServletResponse rejected = pass(filter, "/api/ip");
+        assertThat(rejected.getStatus()).isEqualTo(429);
+        assertThat(rejected.getContentType()).contains("application/json");
+        assertThat(rejected.getContentAsString())
+                .contains("\"status\":429")
+                .contains("\"error\":\"too many requests\"")
+                .contains("\"retryAfter\":60");
+    }
+
+    @Test
+    void healthzStaticAssetsAndErrorAreNotLimited() throws ServletException, IOException {
         RateLimiter limiter = new RateLimiter(1, fixedClock());
         RateLimitFilter filter = new RateLimitFilter(limiter, resolver);
 
         // 耗尽 /ip 的额度
         pass(filter, "/ip");
-        pass(filter, "/ip");
+        assertThat(pass(filter, "/ip").getStatus()).isEqualTo(429);
 
-        // 静态资源与 /error 不受限
+        // 健康检查、静态资源与 /error 全部豁免
+        assertThat(pass(filter, "/healthz").getStatus()).isEqualTo(200);
         assertThat(pass(filter, "/assets/app.css").getStatus()).isEqualTo(200);
         assertThat(pass(filter, "/favicon.svg").getStatus()).isEqualTo(200);
         assertThat(pass(filter, "/error").getStatus()).isEqualTo(200);
@@ -71,8 +89,7 @@ class RateLimitFilterTest {
     }
 
     @Test
-    void clientIpComesFromResolverNotRemoteAddr() throws ServletException, IOException {
-        // 经过代理：RemoteAddr 是代理，客户端 IP 由 XFF 判定 —— 限流按客户端算
+    void clientIpComesFromResolverNotRemoteAddrAndCachesOnRequest() throws ServletException, IOException {
         RateLimiter limiter = new RateLimiter(1, fixedClock());
         RateLimitFilter filter = new RateLimitFilter(limiter, resolver);
 
@@ -81,9 +98,11 @@ class RateLimitFilterTest {
         MockHttpServletResponse r1 = new MockHttpServletResponse();
         filter.doFilter(first, r1, new MockFilterChain());
         assertThat(r1.getStatus()).isEqualTo(200);
+        // 解析结果已缓存在 request attribute，控制器直接复用无需二次解析
+        assertThat(first.getAttribute(RequestChainResolver.ATTR_CHAIN_RESULT)).isNotNull();
 
         MockHttpServletRequest second = request("/ip");
-        second.addHeader("X-Forwarded-For", "203.0.113.7"); // 同一客户端
+        second.addHeader("X-Forwarded-For", "203.0.113.7");
         MockHttpServletResponse r2 = new MockHttpServletResponse();
         filter.doFilter(second, r2, new MockFilterChain());
         assertThat(r2.getStatus()).isEqualTo(429);
@@ -96,8 +115,6 @@ class RateLimitFilterTest {
         assertThat(r3.getStatus()).isEqualTo(200);
     }
 
-    // ---- 工具 ----
-
     private MockHttpServletResponse pass(RateLimitFilter filter, String uri)
             throws ServletException, IOException {
         MockHttpServletResponse response = new MockHttpServletResponse();
@@ -106,6 +123,6 @@ class RateLimitFilterTest {
     }
 
     private static Clock fixedClock() {
-        return Clock.fixed(Instant.ofEpochSecond(0), ZoneOffset.UTC);
+        return Clock.fixed(Instant.ofEpochSecond(1_700_000_000L), ZoneOffset.UTC);
     }
 }

@@ -11,11 +11,13 @@ RUN --mount=type=cache,target=/root/.m2 mvn -q package -Dmaven.test.skip=true
 
 # ---------- 运行层：非 root、无 curl（busybox wget 足够做健康检查） ----------
 FROM eclipse-temurin:17-jre-alpine
+LABEL org.opencontainers.image.title="ipback" \
+      org.opencontainers.image.description="Self-hosted client IP service with full proxy-chain forensics"
 RUN addgroup -S -g 1000 app && adduser -S -u 1000 -G app app
 WORKDIR /app
 COPY --from=build /build/target/ip-back-*.jar app.jar
 USER app
 EXPOSE 8081
 HEALTHCHECK --interval=5s --timeout=3s --start-period=25s --retries=10 \
-  CMD wget -q -O /dev/null http://127.0.0.1:8081/ip || exit 1
+  CMD sh -c 'wget -q -O /dev/null "http://127.0.0.1:${SERVER_PORT:-8081}/healthz"' || exit 1
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "app.jar"]

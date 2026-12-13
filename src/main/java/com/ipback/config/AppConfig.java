@@ -1,5 +1,6 @@
 package com.ipback.config;
 
+import com.ipback.core.ForwardingHeaderMode;
 import com.ipback.core.TrustedProxies;
 import com.ipback.ratelimit.RateLimiter;
 import org.slf4j.Logger;
@@ -23,10 +24,25 @@ public class AppConfig {
 
     @Bean
     public TrustedProxies trustedProxies(AppProperties props) {
-        TrustedProxies trusted = TrustedProxies.parse(props.trustedProxies());
-        log.info("ipback 启动：trusted-proxies = {}，rate-limit = {} 次/分钟",
-                trusted.describe(), props.rateLimitPerMinute() > 0 ? props.rateLimitPerMinute() : "关闭");
-        return trusted;
+        return TrustedProxies.parse(props.trustedProxies());
+    }
+
+    @Bean
+    public ForwardingHeaderMode forwardingHeaderMode(AppProperties props, TrustedProxies trusted) {
+        if (props.rateLimitPerMinute() < 0) {
+            throw new IllegalArgumentException(
+                    "Invalid rate-limit-per-minute: " + props.rateLimitPerMinute() + " (must be >= 0)");
+        }
+        ForwardingHeaderMode mode = ForwardingHeaderMode.parse(props.forwardingHeader());
+        String cors = (props.corsAllowedOrigins() == null || props.corsAllowedOrigins().isBlank())
+                ? "disabled" : props.corsAllowedOrigins().trim();
+        log.info("ipback started: name={}, trusted-proxies={}, forwarding-header={}, rate-limit={}, cors={}",
+                props.name(),
+                trusted.describe(),
+                mode.name().toLowerCase(),
+                props.rateLimitPerMinute() > 0 ? props.rateLimitPerMinute() + "/min" : "disabled",
+                cors);
+        return mode;
     }
 
     @Bean

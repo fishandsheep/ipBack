@@ -115,7 +115,7 @@ curl -H "X-Forwarded-For: 6.6.6.6" http://localhost:9002/api/ip
 
 ```yaml
 healthcheck:            # App 就绪的判定标准
-  test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
+  test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
 depends_on:
   app1:
     condition: service_healthy   # 等 App 健康后才启动 Nginx

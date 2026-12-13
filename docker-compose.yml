@@ -5,8 +5,10 @@
 #
 # 生产部署建议：
 #   放在自有反向代理后面时，把 TRUSTED_PROXIES 改成代理的 IP/网段（如 172.18.0.5），
-#   App 才会采信代理写入的 X-Forwarded-For；默认 none = 不信任任何代理（最安全）
-#   RATE_LIMIT_PER_MINUTE 按需调整（默认 120，0 = 关闭）
+#   App 才会采信代理写入的 X-Forwarded-For / Forwarded；默认 none = 不信任任何代理（最安全）
+#   FORWARDING_HEADER=auto（默认，防头走私）| xff | forwarded（纯 RFC 7239 架构）
+#   RATE_LIMIT_PER_MINUTE=120（GCRA 平滑限流，0 = 关闭）
+#   CORS_ALLOWED_ORIGINS=（留空关闭防内网拓扑泄露；公网 API 可设 * 或精确域名列表）
 services:
   ipback:
     build: .
@@ -17,10 +19,19 @@ services:
     environment:
       - APP_NAME=ipback
       - TRUSTED_PROXIES=none
+      # - FORWARDING_HEADER=auto
       # - RATE_LIMIT_PER_MINUTE=120
+      # - CORS_ALLOWED_ORIGINS=*
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
       interval: 5s
       timeout: 3s
       retries: 10

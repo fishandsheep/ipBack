@@ -65,7 +65,7 @@ services:
       - APP_NAME=app1
       - TRUSTED_PROXIES=172.22.0.100,172.22.0.101
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
       interval: 2s
       timeout: 3s
       retries: 10
@@ -80,7 +80,7 @@ services:
       - APP_NAME=app2
       - TRUSTED_PROXIES=172.22.0.100,172.22.0.101
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
       interval: 2s
       timeout: 3s
       retries: 10

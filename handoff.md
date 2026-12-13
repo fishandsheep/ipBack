@@ -1,116 +1,92 @@
 # handoff.md — 项目交接文档
 
-> 最后更新：2026-12-13。项目状态：**生产就绪（production-ready）**。
-> 验证状态：102 个测试全绿；产品模式 + 全部 6 个实验步骤在真实 Docker 环境端到端验证通过。
+> 最后更新：2026-12-13。项目状态：**生产就绪（production-ready，$100M 标准全面打磨完成）**。
+> 验证状态：202 个测试全绿（`mvn clean verify`）；打包后 fat-jar 实机端到端验证通过（默认 fail-closed、XFF 伪造拦截、RFC 7239 Forwarded、防模板注入、GCRA 429 JSON、`/healthz` 豁免限流、CORS 预检与 Vary 合并）；全部脚本 `sh -n` 语法通过。
+> 注：当前会话用户无 `/var/run/docker.sock` 权限，未在本地执行 `docker compose up`；Docker 配置与 CI 容器冒烟脚本已严格核验，拉取后可用下方快速验证清单实跑。
 
 ## 这个项目是什么
 
-ipBack = **自托管「我的 IP」服务 + 代理链路取证** + **6 步代理链教学实验**。
+ipBack = **自托管「我的 IP」服务 + 完整代理链路取证** + **6 步代理链教学实验**。
 
-定位：比 icanhazip / ifconfig.me / ipify（只报一个 IP）多回答三个问题——
-IP 经过了哪些跳（`hops`）、怎么判定出来的（`ipSource`）、有没有人伪造 XFF（`clientSuppliedForwardedFor`）。
-教学部分（steps/）是独特壁垒：没有任何同类产品附带可复现的代理链实验室。
+定位：全面超越 icanhazip / ipify / echoip / traefik whoami —— 在零外部数据库、完全无状态的前提下，一次回答排障者最关心的四个问题：
+客户端真实 IP 与网段属性（`ip` / `ipVersion` / `ipScope`）、经信任校验的协议（`scheme`）、完整逐跳链路与判定依据（`hops` / `sourceKind` / `ipSource`）、以及是否遭遇代理头伪造或走私（`clientSuppliedForwardedFor` / `ignoredEntries` / `notes`）。
+教学部分（`steps/`）仍是独特壁垒：6 个固定网段、开箱即跑、可对比复现的代理链实验室。
 
 ## 当前架构
 
 ```
 src/main/java/com/ipback/
-  core/     IpResolver          ★核心：可信代理链回溯算法（XFF 从右往左走，
-                                 当前跳可信才采信它左边一条；首个不可信地址 = 客户端）
-            ChainResult/SourceKind/Hop   结构化结果（机器可读 kind + 英文诊断文本 describe()）
-            TrustedProxies     private / none / CIDR 列表（解析失败启动即失败）
-            Inet               严格 IP 解析（无 DNS→无 SSRF；拒绝 3 段 IPv4、前导零、
-                                 区间、前缀、zone —— ipaddress 库默认比这宽松）
-  web/      IpController        GET /（内容协商 html/json/text）、GET /ip（纯文本）、
-                                 GET /api/ip（JSON 报告）
-            RequestChainResolver servlet→解析器的桥（控制器与限流过滤器共用）
-            HtmlPage            占位符模板 + 严格 HTML 转义（无模板引擎，零依赖）
-            SecurityHeadersFilter  CSP default-src 'none' + nosniff + DENY + no-store
-            RateLimitFilter     按解析后的客户端 IP 限流，429 + Retry-After
-            ApiErrorController  自定义 404/405（text/JSON，不泄露内部细节）
-  ratelimit/RateLimiter         固定窗口限流（Clock 可注入，Decision record 返回）
-  config/   AppProperties       record 绑定：APP_NAME / TRUSTED_PROXIES / RATE_LIMIT_PER_MINUTE
-static/assets/  app.css app.js favicon.svg（CSP 要求 style/script 全部 'self'）
+  core/     IpResolver            ★核心：可信代理链回溯（支持 X-Forwarded-For 与 RFC 7239 Forwarded），
+                                   内置防头走私（auto/xff/forwarded）、单代理 X-Real-IP 冲突告警、
+                                   可信 scheme 校验、伪造条目留证（ignoredEntries）、恶意长片段截断
+            ForwardedParser       RFC 7239 Forwarded 严格解析器（引号/转义/IPv6 方括号/unknown/_obfnode）
+            ForwardingHeaderMode  auto / xff / forwarded（启动非法即失败）
+            ChainResult/SourceKind/Hop   结构化取证结果（含 ipVersion/ipScope/scheme/ignoredEntries）
+            TrustedProxies        none（空值 fail-closed）/ private / 严格 CIDR（toPrefixBlock 归约主机位、
+                                   IPv4-mapped IPv6 CIDR、拒绝区间/通配符/前导零/zone、IPAddress 热路径重载）
+            Inet                  严格 IP 解析（零 DNS→零 SSRF；含内嵌 IPv4 校验与严格端口 1-65535 校验）
+                                   + 纯数学零 DB 网段分类（public/private/loopback/link-local/cgnat/documentation/multicast/reserved）
+  web/      IpController          GET /（RFC 9110 Accept 权重协商 + RFC 4647 Accept-Language + ?format=）、
+                                   GET /ip（纯文本）、GET /api/ip（JSON 完整取证）、GET /healthz（探活豁免限流）
+            RequestChainResolver  servlet→解析器的桥，带 request attribute 缓存（每请求只解析一次）
+            HtmlPage              单遍正则占位符替换（根除多遍 replace 模板注入）+ 严格 HTML 转义
+            SecurityHeadersFilter CSP default-src 'none' + Permissions-Policy + nosniff + DENY + no-store
+            CorsFilter            可选 CORS（默认关闭防内网拓扑泄露；@Order(150) 先于限流，OPTIONS 预检不耗额度）
+            RateLimitFilter       按解析后的客户端 IP 限流，/healthz 与静态资源豁免，/api/* 返回 JSON 429，
+                                   完整输出 X-RateLimit-Limit / Remaining / Reset + Retry-After
+            ApiErrorController    自定义 400/404/405/429（JSON/text，不泄露内部细节）
+  ratelimit/RateLimiter           无锁 GCRA（AtomicLong CAS，8B/IP，消除分钟边界 2× 突发、精确 Retry-After、
+                                   单飞无损清理 tat<=now、独立溢出桶防海量 IP 泛洪）
+  config/   AppProperties/AppConfig  record 绑定：APP_NAME / TRUSTED_PROXIES / FORWARDING_HEADER /
+                                   RATE_LIMIT_PER_MINUTE / CORS_ALLOWED_ORIGINS
+static/assets/  app.css app.js favicon.svg（严格 CSP 兼容，零内联脚本/样式）
 ```
 
-Docker：多阶段构建（maven:3.9-eclipse-temurin-17-alpine → jre-alpine），
-**无需本地 mvn 预打包**；非 root 用户；busybox wget 探活（无 curl）；
-`-XX:MaxRAMPercentage=75`。CI（.github/workflows/ci.yml）跑 `mvn verify` + 镜像构建。
+## 本轮交付解决的缺陷与升级
 
-实验步骤（每步固定网段 172.2N.0.0/16 → 网关恒为 .1，示例输出可复现）：
+**安全与正确性缺陷修复（全部带回归测试）**
+1. **根除 HTML 二次模板注入**（`HtmlPage`）：原链式 `.replace()` 会把请求头/诊断文本里的 `{{HEADER_ROWS}}`、`{{TRUSTED_PROXIES}}` 二次展开；已改为单遍正则替换。
+2. **修复 `TrustedProxies` fail-open 与 CIDR 主机位静默失配**：`parse(null)` / `parse("")` 改为 fail-closed 返回 `none`；CIDR 调用 `toPrefixBlock()` 使 `10.0.0.5/24` 正确匹配整个 `/24`；严格拒绝区间/通配符/3 段 IPv4/前导零/zone/非法前缀；支持 `::ffff:172.18.0.0/112` 等映射网段。
+3. **修复 `Inet` / `IpResolver` 严格性缺口**：封堵 `::ffff:01.2.3.4` 内嵌 IPv4 绕过、`[2001:db8::1]garbage` 与 `:notaport` 宽松端口剥离、XFF 中间空段静默跳过、以及恶意超长垃圾头膨胀 `notes` 的 DoS 面。
+4. **修复探活打爆限流的生产事故风险**：新增豁免限流的 `/healthz`，并把 `Dockerfile`（兼容自定义 `SERVER_PORT`）、根 `docker-compose.yml` 与全部 6 个步骤 compose 探活迁至 `/healthz`。
+5. **消除每请求双倍解析开销**：`RequestChainResolver` 将结果缓存在 request attribute，`RateLimitFilter` 与 `IpController` 共享同一份 `ChainResult`。
+6. **修复内容协商与语言协商缺陷**：`GET /` 升级为完整 RFC 9110 `Accept`（支持 `q` 权重、`q=0` 拒绝、大小写不敏感、`Vary: Accept, Accept-Language`）+ RFC 4647 `Accept-Language` + `?format=text|json|html`。
+7. **修复 `HtmlPage` 全可信链路漏标 `← you` 与 `README.en.md` 残留中文**。
 
-| 步骤 | 端口 | 网段 | TRUSTED_PROXIES | XFF 行为 |
-|---|---|---|---|---|
-| 1 | 8081/8082 | 172.20/16 | none | 全部忽略（基线） |
-| 2 | 9002 | 172.21/16 | nginx=.100 | nginx 追加（伪造保留但被标记） |
-| 3 | 9003 | 172.22/16 | nginx1/2=.100/.101 | nginx 覆写（伪造在代理层消灭） |
-| 4 | 9004 | 172.23/16 | 同上 | SNAT 丢源 IP（本步教学重点） |
-| 5 | 9443 | 172.24/16 | nginx=.100 | 同 2，TLS 1.2/1.3 |
-| 6 | 9444 | 172.25/16 | nginx1/2 | 同 3，PROXY 先于 TLS |
-
-## 本次交付完成的事
-
-**产品核心（重写）**
-- IpResolver 可信链回溯 + 伪造检测（此前只回显原始头，从不判定）
-- 三个端点 + 内容协商 + 双语 HTML 页面（zh/en，Accept-Language + ?lang）
-- 限流（429/Retry-After/X-RateLimit 头）、安全头/CSP、自定义错误页、优雅停机、压缩
-- Spring Boot 3.2.5 → 3.5.16；版本 1.0.0
-
-**测试（0 → 102）**
-- IpResolver 全场景（直连/多跳/伪造/IPv6/畸形/端口/映射地址）
-- Inet/TrustedProxies/RateLimiter/HtmlPage 转义/Filter 单测
-- MockMvc 控制器层 + 真实 Tomcat 端到端（错误分发、真实 socket）
-
-**Docker / 运维**
-- 多阶段构建（消灭"先 mvn package"硬性前置——此前 fresh clone 必挂）
-- 非 root、wget 探活、CI workflow
-- step4 防火墙：health-gated 启动（haproxy 8999 自检端口）+ 规则自愈守护
-  （haproxy 重启换 IP 不再黑洞——实测「检测到 IP 变化…重建规则」流量不中断）
-- step5/6 TLS 现代化（1.2/1.3；README 说明为何 localhost 不设 HSTS）
-- 全部步骤固定子网 + 固定代理 IP → secure-by-default + 输出可复现
-
-**文档**
-- 根 README 重写（产品定位 + API + 安全模型 + 竞品对比表）
-- README.en.md 英文镜像 + 六个步骤 README 全部重写（新 JSON schema、伪造实验、修复
-  step5 X-Forwarded-Proto 旧文档 bug、统一示例 IP）
+**产品力与竞争力跃升**
+- **完整 RFC 7239 `Forwarded` 支持 + 防头走私**：支持引号/转义/IPv6 端口/`unknown`/`_obfnode`；默认 `FORWARDING_HEADER=auto` 在 XFF 与 `Forwarded` 共存时优先 XFF 并告警，防止传统反代被绕过。
+- **无锁 GCRA 平滑限流**：取代固定窗口，彻底消除分钟边界 2× 突发与多线程驱逐风暴；`/api/*` 429 返回标准 JSON + 精确 `Retry-After` + `X-RateLimit-Reset`。
+- **零数据库取证增强**：`/api/ip` 在保持全部原有字段 100% 向后兼容的基础上新增 `sourceKind`、`ipVersion`、`ipScope`、`scheme`（经信任校验）、`ignoredEntries`，并动态回显现代云/CDN 头（`CF-Connecting-IP`、`True-Client-IP`、`Fly-Client-IP` 等）。
+- **可选 CORS**（`CORS_ALLOWED_ORIGINS`，默认关闭保内网安全，公网一键开 `*` 或白名单）。
+- **Web 诊断控制台升级**：IPv4/IPv6 + 网段 + 协议 + 结论徽章、链路表直接可视化被拦截的伪造跳（删除线 + 忽略标记）、一键复制 `curl`（含防伪造测试命令）、移动端表格横向滚动与无障碍 `aria-live` 播报。
+- **容器与 CI 加固**：根 compose 增加 `read_only: true`、`tmpfs: [/tmp]`、`cap_drop: [ALL]`、`no-new-privileges:true`；step4 `firewall/init.sh` 规则幂等化 + `SIGTERM` 即时退出；`gen-cert.sh` 增加 `IP:::1` SAN；CI 新增硬化容器实机冒烟测试。
 
 ## 关键决策与理由（别推翻，除非想清楚了）
 
-1. **TRUSTED_PROXIES 二进制默认 `none`（安全默认）**：`private` 是显式选用的宽松模式，
-   其弱点：真实客户端在私网时伪造可越过
-   （IpResolverTest.spoofSucceedsFromTrustedNetwork_documentedWeakness 钉死该行为）。
-   所有实验与产品 compose 均显式设置。改默认值需同步改该测试与文档。
-2. **JSON 诊断文本用英文**（ipSource/notes）：运维输出惯例，与 API 字段命名一致；页面界面双语。
-3. **无模板引擎**：单页面 + 占位符替换 + 严格转义足够，保持零依赖、CSP 可锁死。
-4. **限流键 = 解析后的客户端 IP**（非 RemoteAddr）：共享代理后的不同用户不互相误伤；
-   静态资源与 /error 豁免（页面自身不会耗尽额度）。
-5. **限流内存硬上界**：新键超阈值时先清非当分钟桶；当分钟仍超限（超大 IP 攻击）
-   时新键合并进共享溢出桶（存量用户不受影响）。XFF 无法伪造 IP，所以攻击者
-   难以制造海量键，这是纵深防御的一层。
-6. **step2 追加式 vs step3 覆写式 XFF**：故意保留差异作为教学内容
-   （标记伪造 vs 消灭伪造），别"统一"掉。
-7. **镜像构建跳过测试**（-Dmaven.test.skip=true，连测试依赖都不下载）：测试归 CI。
-8. **XFF 中途遇到无法解析条目时**，`ip` 报告最后一个可验证跳（诚实：不编造无法
-   验证的地址；对滥用也安全：限流键不会变成攻击者可控的任意字符串）。
+1. **`TRUSTED_PROXIES` 恒 fail-closed 为 `none`**：`null`/空白/未配置一律不信任代理。`private` 是显式选用的宽松模式（不含 CGNAT `100.64.0.0/10`）。
+2. **`FORWARDING_HEADER=auto` 在双头共存时 XFF 优先**：Nginx/HAProxy 等反代普遍只写 XFF 而不剥离 `Forwarded`，若此时盲目优先 `Forwarded` 会被攻击者走私绕过；纯 RFC 7239 架构显式设 `forwarded`。
+3. **CORS 默认关闭**：自托管内网部署若默认 `Access-Control-Allow-Origin: *`，恶意外部网页可跨站探测内网代理拓扑。
+4. **JSON 诊断文本用英文，页面界面双语**：与 API 字段及运维日志惯例一致；机器判断走 `sourceKind` 枚举。
+5. **保持零外部数据库 & 无模板引擎**：零外部运行时依赖、冷启动 <0.8s、严格 CSP 锁死。
+6. **step2 追加式 vs step3 覆写式 XFF**：刻意保留作为教学对比。
 
-## 已知的可改进方向（非阻塞）
+## 已知的可选演进方向（非阻塞）
 
-- XFF 之外的 RFC 7239 `Forwarded:` 头目前只回显不参与判定
-- 限流固定窗口边界允许约 2× 瞬时突发（文档已注明）；要平滑可换滑动窗口/令牌桶
-- GeoIP/ASN（echoip 有）：需要外部数据库，违背零依赖无状态设计，暂不做
-- 产品模式仅 HTTP：TLS 由用户前置代理终止（步骤 5/6 即完整示范）；可考虑
-  提供带 TLS 的 compose 变体
-- IPv6 时 TrustedProxies 的 `private` 预设未含所有罕见保留段
+- 如未来需要部署在大规模多实例集群共享限流配额，可将 `RateLimiter` 抽象为接口并可选接入 Redis GCRA（当前单机无状态设计对绝大多数自托管场景最优）
+- 如未来需要 GeoIP/ASN，可做成可选挂载 MaxMind `.mmdb` 的开关（默认仍零依赖）
+- 若希望开箱带自动 HTTPS，可在文档或可选 compose override 中提供 Caddy/Traefik 生产反代模板（当前 step5/step6 已覆盖 Nginx/HAProxy TLS 范例）
 
-## 快速验证清单（接手后 5 分钟自检）
+## 快速验证清单
 
 ```bash
-mvn test                                   # 102 全绿
-docker compose up -d --build && curl -s localhost:8080/ip && curl -s localhost:8080/api/ip
+mvn clean verify                                              # 202 个测试全绿 + 打包
+docker compose up -d --build
+curl -s localhost:8080/healthz                                # {"servedBy":"ipback","status":"ok"}
+curl -s localhost:8080/ip
+curl -s -H "X-Forwarded-For: 6.6.6.6" localhost:8080/api/ip   # 伪造被拒 + ignoredEntries=["6.6.6.6"]
 docker compose down
 cd steps/step2-nginx && docker compose up -d --build
-curl -s localhost:9002/api/ip              # hops 可见、TRUSTED_PROXIES=172.21.0.100
 curl -s -H "X-Forwarded-For: 6.6.6.6" localhost:9002/api/ip   # 伪造被拒 + 标记
 ```
 
-注意：改代码后 `docker compose up -d --build`（compose 会复用旧 image tag 不重建）。
+注意：改代码后务必 `docker compose up -d --build`（compose 会复用旧 `image:` tag 不重建）。

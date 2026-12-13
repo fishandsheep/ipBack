@@ -1,89 +1,200 @@
 package com.ipback.core;
 
+import inet.ipaddr.IPAddress;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * 客户端真实 IP 解析器 —— 整个服务的核心。
+ * 客户端真实 IP 与代理链路取证解析器 —— 整个服务的核心。
  *
- * <p>模型：每个可信代理在转发时会把它「看到的对端地址」追加到 X-Forwarded-For 末尾。
- * 因此 XFF 最右边的条目由离 App 最近的代理写入，越往左离 App 越远。从 RemoteAddr
- * 出发、沿 XFF 从右往左走，只要当前跳是可信代理，它左边的条目就可信地描述了再往外
- * 的一跳；遇到第一个不可信的地址，它就是客户端。</p>
+ * <p>模型：每个可信代理在转发时会把它「看到的对端地址」追加到转发头（{@code X-Forwarded-For}
+ * 或 RFC 7239 {@code Forwarded}）末尾。从 RemoteAddr 出发、沿转发头从右往左走，
+ * 只要当前跳是可信代理，它左边的条目就可信地描述了再往外的一跳；遇到第一个不可信地址，
+ * 它就是客户端。</p>
  *
- * <pre>
- *   C ──► A(可信) ──► B(可信) ──► App
- *   RemoteAddr = B；XFF = [C, A]
- *   走法：B 可信 → 取 XFF[1]=A；A 可信 → 取 XFF[0]=C；C 不可信 → 客户端 = C ✓
- * </pre>
- *
- * <p>客户端伪造 XFF 首段（如 {@code X-Forwarded-For: 6.6.6.6}）时，伪造值只会落在
- * 结果左侧、永远不会被走到：真实地址（由我们的代理追加）在更右边，先命中。
- * 伪造段通过 {@code clientSuppliedForwardedFor} 标记暴露出来。</p>
+ * <p>安全特性：</p>
+ * <ul>
+ *   <li>客户端伪造的左侧条目永不被采信，且通过 {@code clientSuppliedForwardedFor} 与
+ *       {@code ignoredEntries} 明确暴露；</li>
+ *   <li>默认 {@link ForwardingHeaderMode#AUTO} 在 XFF 与 Forwarded 同时出现时优先 XFF
+ *       并告警，防止未清理 Forwarded 头的传统反代（Nginx/HAProxy）被头走私绕过；</li>
+ *   <li>{@code X-Forwarded-Proto} / {@code Forwarded: proto=} 仅在对端可信时采信；</li>
+ *   <li>诊断文本对攻击者可控的原始片段做长度封顶，防止日志/响应膨胀。</li>
+ * </ul>
  */
 @Component
 public class IpResolver {
 
-    private final TrustedProxies trusted;
+    /** 诊断文本中原始片段的最大长度（防超大恶意头膨胀响应）。 */
+    private static final int MAX_SNIPPET_LEN = 96;
 
-    public IpResolver(TrustedProxies trusted) {
-        this.trusted = trusted;
+    /** 最多记录多少条被忽略的客户端注入条目（防超大逗号列表内存膨胀）。 */
+    private static final int MAX_IGNORED_ENTRIES = 16;
+
+    private final TrustedProxies trusted;
+    private final ForwardingHeaderMode headerMode;
+
+    /** 一次请求的原始取证输入（与 Servlet 解耦，便于单测）。 */
+    public record RequestEvidence(
+            String remoteAddr,
+            String forwardedFor,
+            String forwarded,
+            String realIp,
+            String forwardedProto,
+            String requestScheme) {
     }
 
-    /**
-     * 解析一次请求的链路。
-     *
-     * @param remoteAddr TCP 层对端地址（request.getRemoteAddr()，无端口）
-     * @param forwardedFor 所有 X-Forwarded-For 头合并后的原始值（可为 null）
-     * @param realIp X-Real-IP 头（可为 null，仅在无 XFF 且对端可信时作为兜底）
-     */
+    public IpResolver(TrustedProxies trusted) {
+        this(trusted, ForwardingHeaderMode.AUTO);
+    }
+
+    @Autowired
+    public IpResolver(TrustedProxies trusted, ForwardingHeaderMode headerMode) {
+        this.trusted = trusted;
+        this.headerMode = headerMode != null ? headerMode : ForwardingHeaderMode.AUTO;
+    }
+
+    /** 便捷重载：只传 RemoteAddr + XFF + X-Real-IP（兼容既有调用与单测）。 */
     public ChainResult resolve(String remoteAddr, String forwardedFor, String realIp) {
-        String start = Inet.normalize(remoteAddr);
+        return resolve(new RequestEvidence(remoteAddr, forwardedFor, null, realIp, null, "http"));
+    }
+
+    /** 解析一次请求的完整链路、可信协议与取证结论。 */
+    public ChainResult resolve(RequestEvidence ev) {
+        IPAddress startAddr = Inet.parse(ev.remoteAddr());
+        boolean peerTrusted = trusted.isTrusted(startAddr);
+        String hop0 = startAddr != null ? startAddr.toCompressedString() : "unknown";
+
         List<String> notes = new ArrayList<>();
         List<Hop> hops = new ArrayList<>();
+        hops.add(new Hop(hop0, peerTrusted, "RemoteAddr"));
 
-        String hop0 = start != null ? start : "unknown";
-        hops.add(new Hop(hop0, trusted.isTrusted(start), "RemoteAddr"));
+        List<String> xffEntries = parseForwardedFor(ev.forwardedFor());
+        List<ForwardedParser.Element> forwardedElements = ForwardedParser.parse(ev.forwarded());
+        boolean hasXff = !xffEntries.isEmpty();
+        boolean hasForwarded = !forwardedElements.isEmpty();
 
-        List<String> entries = parseForwardedFor(forwardedFor);
+        String baseScheme = normalizeScheme(ev.requestScheme(), "http");
 
-        if (entries.isEmpty()) {
-            // 无 XFF：链路只有一跳。对端不可信 = 直连，客户端就是它；
-            // 对端可信却没有 XFF，再给 X-Real-IP 一次机会（部分代理只写这个头）。
-            if (trusted.isTrusted(start) && realIp != null) {
-                String candidate = Inet.normalize(realIp);
-                if (candidate != null) {
-                    hops.add(new Hop(candidate, trusted.isTrusted(candidate), "X-Real-IP"));
-                    return new ChainResult(SourceKind.XFF_REAL_IP, candidate,
-                            List.copyOf(hops), false, notes);
+        // ---- 场景 1：TCP 对端不可信 —— 一切客户端自报转发头一律忽略 ----
+        if (!peerTrusted) {
+            if (hasXff || hasForwarded) {
+                List<String> ignored = new ArrayList<>();
+                if (hasXff) {
+                    collectIgnored(ignored, xffEntries);
                 }
-                notes.add("X-Real-IP value is not a valid address, ignored: " + realIp);
+                if (hasForwarded) {
+                    collectIgnored(ignored, forwardedElements.stream()
+                            .map(e -> e.forValue() != null ? e.forValue() : e.raw())
+                            .toList());
+                }
+                int totalIgnored = xffEntries.size() + forwardedElements.size();
+                notes.add(headerListLabel(hasXff, hasForwarded) + " has " + totalIgnored
+                        + " entr" + (totalIgnored == 1 ? "y" : "ies")
+                        + " not vouched for by a trusted proxy (client-injectable), ignored");
+                noteUntrustedProtoIfPresent(ev.forwardedProto(), baseScheme, notes);
+                noteUntrustedRealIpIfPresent(ev.realIp(), notes);
+                return buildResult(SourceKind.PEER_UNTRUSTED, startAddr, hop0, baseScheme,
+                        hops, true, ignored, notes);
             }
-            return new ChainResult(SourceKind.REMOTE_ADDR, hop0, List.copyOf(hops), false, notes);
+            noteUntrustedProtoIfPresent(ev.forwardedProto(), baseScheme, notes);
+            noteUntrustedRealIpIfPresent(ev.realIp(), notes);
+            return buildResult(SourceKind.REMOTE_ADDR, startAddr, hop0, baseScheme,
+                    hops, false, List.of(), notes);
         }
 
-        // 从右往左走：只要当前跳可信，它左边那条就描述了更外的一跳
+        // ---- 场景 2：TCP 对端可信 —— 按 ForwardingHeaderMode 选定主链路头 ----
+        boolean useForwarded = false;
+        boolean useXff = false;
+        switch (headerMode) {
+            case AUTO -> {
+                if (hasXff) {
+                    useXff = true;
+                    if (hasForwarded) {
+                        notes.add("Both X-Forwarded-For and Forwarded headers are present; "
+                                + "using X-Forwarded-For (strip unused forwarding headers at your proxy)");
+                    }
+                } else if (hasForwarded) {
+                    useForwarded = true;
+                }
+            }
+            case XFF -> {
+                if (hasXff) {
+                    useXff = true;
+                } else if (hasForwarded) {
+                    notes.add("Forwarded header ignored (forwarding-header mode is xff)");
+                }
+            }
+            case FORWARDED -> {
+                if (hasForwarded) {
+                    useForwarded = true;
+                    if (hasXff) {
+                        notes.add("Both Forwarded and X-Forwarded-For headers are present; "
+                                + "using Forwarded (forwarding-header mode is forwarded)");
+                    }
+                } else if (hasXff) {
+                    useXff = true;
+                }
+            }
+        }
+
+        String verifiedScheme = resolveTrustedScheme(
+                useForwarded ? forwardedElements : List.of(), ev.forwardedProto(), baseScheme, notes);
+
+        if (useXff) {
+            return walkXff(startAddr, hop0, xffEntries, ev.realIp(), verifiedScheme, hops, notes);
+        }
+        if (useForwarded) {
+            return walkForwarded(startAddr, hop0, forwardedElements, ev.realIp(), verifiedScheme, hops, notes);
+        }
+
+        // ---- 场景 3：无 XFF / Forwarded，对端可信，尝试 X-Real-IP 兜底 ----
+        if (ev.realIp() != null && !ev.realIp().isBlank()) {
+            IPAddress candidate = Inet.parseWithOptionalPort(ev.realIp());
+            if (candidate != null) {
+                String candidateIp = candidate.toCompressedString();
+                hops.add(new Hop(candidateIp, trusted.isTrusted(candidate), "X-Real-IP"));
+                return buildResult(SourceKind.XFF_REAL_IP, candidate, candidateIp, verifiedScheme,
+                        hops, false, List.of(), notes);
+            }
+            notes.add("X-Real-IP value is not a valid address, ignored: " + snippet(ev.realIp()));
+        }
+        return buildResult(SourceKind.REMOTE_ADDR, startAddr, hop0, verifiedScheme,
+                hops, false, List.of(), notes);
+    }
+
+    private ChainResult walkXff(IPAddress startAddr, String hop0, List<String> entries, String realIp,
+                                String scheme, List<Hop> hops, List<String> notes) {
+        IPAddress currentAddr = startAddr;
         String current = hop0;
+        IPAddress clientAddr = startAddr;
         String client = hop0;
-        SourceKind kind = trusted.isTrusted(start) ? SourceKind.XFF : SourceKind.PEER_UNTRUSTED;
-        boolean clientUntrusted = !trusted.isTrusted(start);
+        SourceKind kind = SourceKind.XFF;
+        boolean clientUntrusted = false;
         boolean hitInvalidEntry = false;
         int idx = entries.size() - 1;
 
-        while (idx >= 0 && trusted.isTrusted(current)) {
+        while (idx >= 0 && trusted.isTrusted(currentAddr)) {
             String raw = entries.get(idx);
             idx--;
-            String ip = Inet.normalize(raw);
-            if (ip == null) {
+            IPAddress parsed = Inet.parseWithOptionalPort(raw);
+            if (parsed == null) {
                 hitInvalidEntry = true;
-                notes.add("X-Forwarded-For contains an unparseable entry, chain ends there: " + raw);
+                String label = raw.isEmpty() ? "<empty>" : snippet(raw);
+                notes.add("X-Forwarded-For contains an unparseable entry, chain ends there: " + label);
                 break;
             }
-            current = ip;
-            hops.add(new Hop(current, trusted.isTrusted(current), "X-Forwarded-For"));
-            if (!trusted.isTrusted(current)) {
+            currentAddr = parsed;
+            current = parsed.toCompressedString();
+            boolean hopTrusted = trusted.isTrusted(currentAddr);
+            hops.add(new Hop(current, hopTrusted, "X-Forwarded-For"));
+            if (!hopTrusted) {
+                clientAddr = currentAddr;
                 client = current;
                 kind = SourceKind.XFF;
                 clientUntrusted = true;
@@ -91,56 +202,235 @@ public class IpResolver {
             }
         }
 
-        // hitInvalidEntry 时无法解析的那条本身也没被消费，多算一条
-        long leftoverCount = hitInvalidEntry ? idx + 2L : idx + 1L;
+        int leftoverEnd = hitInvalidEntry ? idx + 1 : idx; // inclusive index in entries
+        int leftoverCount = leftoverEnd + 1;
         boolean leftover = leftoverCount > 0;
-        if (hitInvalidEntry) {
-            kind = SourceKind.XFF_TRUNCATED;
-            client = current;
-        } else if (!clientUntrusted) {
-            // XFF 走完、沿途全可信：要么链路在可信域内继续延伸（某代理没追加），
-            // 要么是本系列实验里 Nginx 直接覆写 XFF 的情况 —— 最外已知跳就是最佳答案。
-            kind = SourceKind.XFF_ALL_TRUSTED;
-            client = current;
-        }
+        List<String> ignored = List.of();
         if (leftover) {
+            ignored = sliceIgnored(entries, leftoverEnd);
             notes.add("X-Forwarded-For has " + leftoverCount
                     + " entr" + (leftoverCount == 1 ? "y" : "ies")
                     + " not vouched for by a trusted proxy (client-injectable), ignored");
         }
 
-        return new ChainResult(kind, client, List.copyOf(hops), leftover, notes);
+        if (hitInvalidEntry) {
+            kind = SourceKind.XFF_TRUNCATED;
+            clientAddr = currentAddr;
+            client = current;
+        } else if (!clientUntrusted) {
+            kind = SourceKind.XFF_ALL_TRUSTED;
+            clientAddr = currentAddr;
+            client = current;
+        }
+
+        noteSingleProxyRealIpDiscrepancy(hops, client, realIp, notes);
+        return buildResult(kind, clientAddr, client, scheme, hops, leftover, ignored, notes);
+    }
+
+    private ChainResult walkForwarded(IPAddress startAddr, String hop0, List<ForwardedParser.Element> elements,
+                                      String realIp, String scheme, List<Hop> hops, List<String> notes) {
+        IPAddress currentAddr = startAddr;
+        String current = hop0;
+        IPAddress clientAddr = startAddr;
+        String client = hop0;
+        SourceKind kind = SourceKind.FORWARDED;
+        boolean clientUntrusted = false;
+        boolean hitInvalidEntry = false;
+        int idx = elements.size() - 1;
+
+        while (idx >= 0 && trusted.isTrusted(currentAddr)) {
+            ForwardedParser.Element elem = elements.get(idx);
+            idx--;
+            if (elem.malformed()) {
+                hitInvalidEntry = true;
+                String label = elem.raw().isEmpty() ? "<empty>" : snippet(elem.raw());
+                notes.add("Forwarded contains a malformed element, chain ends there: " + label);
+                break;
+            }
+            if (elem.isObfuscatedOrUnknown()) {
+                hitInvalidEntry = true;
+                notes.add("Forwarded contains an obfuscated/unknown node (" + snippet(elem.forValue())
+                        + "), chain ends there");
+                break;
+            }
+            IPAddress parsed = Inet.parseWithOptionalPort(elem.forValue());
+            if (parsed == null) {
+                hitInvalidEntry = true;
+                notes.add("Forwarded contains an unparseable for= address, chain ends there: "
+                        + snippet(elem.forValue()));
+                break;
+            }
+            currentAddr = parsed;
+            current = parsed.toCompressedString();
+            boolean hopTrusted = trusted.isTrusted(currentAddr);
+            hops.add(new Hop(current, hopTrusted, "Forwarded"));
+            if (!hopTrusted) {
+                clientAddr = currentAddr;
+                client = current;
+                kind = SourceKind.FORWARDED;
+                clientUntrusted = true;
+                break;
+            }
+        }
+
+        int leftoverEnd = hitInvalidEntry ? idx + 1 : idx;
+        int leftoverCount = leftoverEnd + 1;
+        boolean leftover = leftoverCount > 0;
+        List<String> ignored = List.of();
+        if (leftover) {
+            List<String> rawValues = elements.stream()
+                    .map(e -> e.forValue() != null ? e.forValue() : e.raw())
+                    .toList();
+            ignored = sliceIgnored(rawValues, leftoverEnd);
+            notes.add("Forwarded has " + leftoverCount
+                    + " entr" + (leftoverCount == 1 ? "y" : "ies")
+                    + " not vouched for by a trusted proxy (client-injectable), ignored");
+        }
+
+        if (hitInvalidEntry) {
+            kind = SourceKind.FORWARDED_TRUNCATED;
+            clientAddr = currentAddr;
+            client = current;
+        } else if (!clientUntrusted) {
+            kind = SourceKind.FORWARDED_ALL_TRUSTED;
+            clientAddr = currentAddr;
+            client = current;
+        }
+
+        noteSingleProxyRealIpDiscrepancy(hops, client, realIp, notes);
+        return buildResult(kind, clientAddr, client, scheme, hops, leftover, ignored, notes);
+    }
+
+    private static ChainResult buildResult(SourceKind kind, IPAddress clientAddr, String clientIp, String scheme,
+                                           List<Hop> hops, boolean clientSupplied,
+                                           List<String> ignoredEntries, List<String> notes) {
+        return new ChainResult(
+                kind,
+                clientIp,
+                Inet.version(clientAddr),
+                Inet.scope(clientAddr),
+                scheme,
+                List.copyOf(hops),
+                clientSupplied,
+                List.copyOf(ignoredEntries),
+                List.copyOf(notes));
     }
 
     /**
-     * 拆分合并后的 XFF 值：逗号分隔、去空白、容忍少量代理附加的端口（1.2.3.4:5678、[::1]:5678）。
-     * 只做切分，合法性留给 {@link Inet#normalize}。
+     * 拆分合并后的 XFF 值：逗号分隔、去空白；全空/纯空白视为无 XFF。
+     * 若非空白且包含空段（如 {@code 203.0.113.7, , 172.18.0.5}），保留空串以便在回溯时显式识别畸形跳。
      */
     private static List<String> parseForwardedFor(String value) {
         if (value == null || value.isBlank()) {
             return List.of();
         }
-        List<String> entries = new ArrayList<>();
-        for (String part : value.split(",")) {
-            String entry = stripPort(part.trim());
-            if (!entry.isEmpty()) {
-                entries.add(entry);
-            }
+        String[] parts = value.split(",", -1);
+        List<String> entries = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            entries.add(part.trim());
         }
         return entries;
     }
 
-    /** 去掉代理偶尔附加的端口：[v6]:port / v4:port（IPv6 本身含冒号，只处理带括号或 IPv4 形态）。 */
-    private static String stripPort(String entry) {
-        if (entry.startsWith("[") && entry.indexOf(']') > 0) {
-            return entry.substring(1, entry.indexOf(']'));
+    /** 仅在单代理场景下比对 X-Real-IP 与解析结论（多跳链路中 X-Real-IP 往往是上一跳代理，不误报）。 */
+    private static void noteSingleProxyRealIpDiscrepancy(List<Hop> hops, String resolvedClient,
+                                                         String realIp, List<String> notes) {
+        if (hops.size() != 2 || realIp == null || realIp.isBlank()) {
+            return;
         }
-        // 恰好一个冒号且左半是 IPv4 形态 → v4:port
-        int colon = entry.indexOf(':');
-        if (colon > 0 && entry.indexOf(':', colon + 1) == -1
-                && entry.indexOf('.') > 0 && entry.indexOf('.') < colon) {
-            return entry.substring(0, colon);
+        IPAddress realAddr = Inet.parseWithOptionalPort(realIp);
+        if (realAddr != null) {
+            String normalizedReal = realAddr.toCompressedString();
+            if (!normalizedReal.equals(resolvedClient)) {
+                notes.add("X-Real-IP (" + normalizedReal + ") disagrees with resolved client IP ("
+                        + resolvedClient + "); check proxy header configuration");
+            }
         }
-        return entry;
+    }
+
+    private static String resolveTrustedScheme(List<ForwardedParser.Element> activeForwarded,
+                                               String forwardedProto, String baseScheme, List<String> notes) {
+        if (!activeForwarded.isEmpty()) {
+            String proto = activeForwarded.get(activeForwarded.size() - 1).proto();
+            if (proto != null && !proto.isEmpty()) {
+                if ("http".equals(proto) || "https".equals(proto)) {
+                    return proto;
+                }
+                notes.add("Forwarded proto value is invalid, ignored: " + snippet(proto));
+            }
+        }
+        if (forwardedProto != null && !forwardedProto.isBlank()) {
+            // 多跳追加时取最右段（离可信边缘最近）
+            String[] parts = forwardedProto.split(",");
+            String candidate = parts[parts.length - 1].trim().toLowerCase(Locale.ROOT);
+            if ("http".equals(candidate) || "https".equals(candidate)) {
+                return candidate;
+            }
+            notes.add("X-Forwarded-Proto value is invalid, ignored: " + snippet(forwardedProto));
+        }
+        return baseScheme;
+    }
+
+    private static void noteUntrustedProtoIfPresent(String forwardedProto, String baseScheme, List<String> notes) {
+        if (forwardedProto == null || forwardedProto.isBlank()) {
+            return;
+        }
+        String candidate = forwardedProto.trim().toLowerCase(Locale.ROOT);
+        if (!candidate.equals(baseScheme)) {
+            notes.add("X-Forwarded-Proto (" + snippet(forwardedProto)
+                    + ") ignored because peer is not a trusted proxy");
+        }
+    }
+
+    private static void noteUntrustedRealIpIfPresent(String realIp, List<String> notes) {
+        if (realIp != null && !realIp.isBlank()) {
+            notes.add("X-Real-IP ignored because peer is not a trusted proxy");
+        }
+    }
+
+    private static String normalizeScheme(String raw, String fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        return ("https".equals(s) || "http".equals(s)) ? s : fallback;
+    }
+
+    private static String headerListLabel(boolean hasXff, boolean hasForwarded) {
+        if (hasXff && hasForwarded) {
+            return "X-Forwarded-For / Forwarded";
+        }
+        return hasForwarded ? "Forwarded" : "X-Forwarded-For";
+    }
+
+    private static List<String> sliceIgnored(List<String> entries, int inclusiveEnd) {
+        int count = inclusiveEnd + 1;
+        int start = Math.max(0, count - MAX_IGNORED_ENTRIES);
+        List<String> out = new ArrayList<>(Math.min(count, MAX_IGNORED_ENTRIES));
+        for (int i = start; i <= inclusiveEnd; i++) {
+            String raw = entries.get(i);
+            out.add(raw.isEmpty() ? "<empty>" : snippet(raw));
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    private static void collectIgnored(List<String> target, List<String> entries) {
+        for (String raw : entries) {
+            if (target.size() >= MAX_IGNORED_ENTRIES) {
+                break;
+            }
+            target.add(raw == null || raw.isEmpty() ? "<empty>" : snippet(raw));
+        }
+    }
+
+    static String snippet(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() <= MAX_SNIPPET_LEN) {
+            return trimmed;
+        }
+        return trimmed.substring(0, MAX_SNIPPET_LEN) + "...";
     }
 }

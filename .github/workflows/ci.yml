@@ -23,3 +23,24 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t ipback-app:ci .
+
+      - name: Smoke-test hardened container
+        run: |
+          docker run -d --name ipback-smoke \
+            --read-only --tmpfs /tmp \
+            --cap-drop=ALL --security-opt no-new-privileges:true \
+            -p 18081:8081 \
+            -e APP_NAME=ci-smoke \
+            -e TRUSTED_PROXIES=none \
+            ipback-app:ci
+          trap 'docker rm -f ipback-smoke || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18081/healthz | grep -q '"status":"ok"'; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:18081/healthz | grep -q '"servedBy":"ci-smoke"'
+          curl -sf http://127.0.0.1:18081/ip | grep -Eq '^[0-9a-fA-F:.]+$'
+          curl -sf -H "X-Forwarded-For: 6.6.6.6" http://127.0.0.1:18081/api/ip \
+            | grep -q '"clientSuppliedForwardedFor":true'
