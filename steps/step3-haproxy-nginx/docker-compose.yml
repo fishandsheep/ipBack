@@ -1,6 +1,10 @@
 # Step 3：浏览器通过 HAProxy + Nginx 调用后端服务
 # HAProxy 在四层（TCP）轮询两个 Nginx，Nginx 在七层轮询两个 App
 # healthcheck 级联：App 就绪 → Nginx 启动并就绪 → HAProxy 启动（见 step2 README「冷启动陷阱」）
+#
+# 网络固定为 172.22.0.0/16，两台 Nginx 固定 IP .100/.101：
+# TRUSTED_PROXIES 只信任写 XFF 头的 Nginx —— PROXY Protocol 在四层还原的
+# 真实 IP 由 Nginx 覆写进 XFF，App 只认可信来源的 XFF
 services:
   haproxy:
     image: haproxy:2.8-alpine
@@ -16,6 +20,9 @@ services:
 
   nginx1:
     image: nginx:alpine
+    networks:
+      default:
+        ipv4_address: 172.22.0.100
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
     healthcheck:
@@ -32,6 +39,9 @@ services:
 
   nginx2:
     image: nginx:alpine
+    networks:
+      default:
+        ipv4_address: 172.22.0.101
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
     healthcheck:
@@ -53,8 +63,9 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app1
+      - TRUSTED_PROXIES=172.22.0.100,172.22.0.101
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
@@ -67,9 +78,16 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app2
+      - TRUSTED_PROXIES=172.22.0.100,172.22.0.101
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
       start_period: 20s
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.22.0.0/16

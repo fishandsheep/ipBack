@@ -1,7 +1,11 @@
-# 排除与镜像构建无关的大目录/文件，减小 build context
+# 只把构建镜像需要的文件送进 build context
 .git
 .gitignore
 .dockerignore
+.github
 CLAUDE.md
 README.md
-steps/
+README.en.md
+handoff.md
+steps
+target

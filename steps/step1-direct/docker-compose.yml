@@ -1,4 +1,7 @@
 # Step 1：浏览器直接调用后端服务（不经过任何代理）
+#
+# 网络固定为 172.20.0.0/16：网关恒为 172.20.0.1（README 示例值可复现）
+# TRUSTED_PROXIES=none：不信任任何代理 —— XFF 是客户端自己声明的，直接忽略
 services:
   app1:
     build:
@@ -7,10 +10,11 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app1
+      - TRUSTED_PROXIES=none
     ports:
       - "8081:8081"
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
@@ -23,11 +27,18 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app2
+      - TRUSTED_PROXIES=none
     ports:
       - "8082:8081"
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
       start_period: 20s
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

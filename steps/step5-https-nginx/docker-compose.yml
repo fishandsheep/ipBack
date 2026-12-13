@@ -1,8 +1,13 @@
 # Step 5：浏览器通过 HTTPS 调用后端服务（Nginx 终止 TLS）
 # 先运行 steps/tls/gen-cert.sh 生成自签名证书
+#
+# 网络固定为 172.24.0.0/16，Nginx 固定 IP 172.24.0.100（信任配置同 Step 2）
 services:
   nginx:
     image: nginx:alpine
+    networks:
+      default:
+        ipv4_address: 172.24.0.100
     ports:
       - "9443:443"
     volumes:
@@ -21,8 +26,9 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app1
+      - TRUSTED_PROXIES=172.24.0.100
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
@@ -35,9 +41,16 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app2
+      - TRUSTED_PROXIES=172.24.0.100
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
       start_period: 20s
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.24.0.0/16

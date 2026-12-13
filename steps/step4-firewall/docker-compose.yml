@@ -1,5 +1,8 @@
 # Step 4：浏览器 → 防火墙 → HAProxy → Nginx → 后端服务
 # 防火墙用 Alpine + iptables 实现（DNAT + SNAT + FORWARD 过滤）
+#
+# 网络固定为 172.23.0.0/16，两台 Nginx 固定 IP .100/.101（信任配置同 Step 3）
+# 防火墙的守护循环：haproxy 容器重启换 IP 后自动重建规则（见 firewall/init.sh）
 services:
   firewall:
     build:
@@ -12,12 +15,27 @@ services:
     ports:
       - "9004:9000"
     depends_on:
-      - haproxy
+      haproxy:
+        condition: service_healthy
+    healthcheck:
+      # 规则真的在表里（init.sh 已跑完）
+      test: ["CMD", "sh", "-c", "iptables -t nat -nL PREROUTING | grep -q 9000"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
 
   haproxy:
     image: haproxy:2.8-alpine
     volumes:
       - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    healthcheck:
+      # 走 127.0.0.1:8999 自检端口（cfg 里定义），不产生穿透全链路的探活流量
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8999/"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     depends_on:
       nginx1:
         condition: service_healthy
@@ -26,6 +44,9 @@ services:
 
   nginx1:
     image: nginx:alpine
+    networks:
+      default:
+        ipv4_address: 172.23.0.100
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
     healthcheck:
@@ -42,6 +63,9 @@ services:
 
   nginx2:
     image: nginx:alpine
+    networks:
+      default:
+        ipv4_address: 172.23.0.101
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
     healthcheck:
@@ -63,8 +87,9 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app1
+      - TRUSTED_PROXIES=172.23.0.100,172.23.0.101
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
@@ -77,9 +102,16 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app2
+      - TRUSTED_PROXIES=172.23.0.100,172.23.0.101
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
       start_period: 20s
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.23.0.0/16

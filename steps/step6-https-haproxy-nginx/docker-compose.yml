@@ -1,6 +1,8 @@
 # Step 6：HTTPS 完整链路 —— HAProxy(四层透传) + Nginx(TLS 终止)
 # 先运行 steps/tls/gen-cert.sh 生成自签名证书
 # healthcheck 级联：App 就绪 → Nginx 启动并就绪 → HAProxy 启动
+#
+# 网络固定为 172.25.0.0/16，两台 Nginx 固定 IP .100/.101（信任配置同 Step 3/4）
 services:
   haproxy:
     image: haproxy:2.8-alpine
@@ -16,6 +18,9 @@ services:
 
   nginx1:
     image: nginx:alpine
+    networks:
+      default:
+        ipv4_address: 172.25.0.100
     volumes:
       - ./nginx-ssl.conf:/etc/nginx/conf.d/default.conf:ro
       - ../tls/certs:/etc/nginx/certs:ro
@@ -33,6 +38,9 @@ services:
 
   nginx2:
     image: nginx:alpine
+    networks:
+      default:
+        ipv4_address: 172.25.0.101
     volumes:
       - ./nginx-ssl.conf:/etc/nginx/conf.d/default.conf:ro
       - ../tls/certs:/etc/nginx/certs:ro
@@ -55,8 +63,9 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app1
+      - TRUSTED_PROXIES=172.25.0.100,172.25.0.101
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
@@ -69,9 +78,16 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app2
+      - TRUSTED_PROXIES=172.25.0.100,172.25.0.101
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
       start_period: 20s
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.25.0.0/16

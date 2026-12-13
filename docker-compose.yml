@@ -1,0 +1,27 @@
+# 产品模式：自托管 IP 查询服务（curl 一行即用）
+#
+#   docker compose up -d --build
+#   curl http://localhost:8080/ip
+#
+# 生产部署建议：
+#   放在自有反向代理后面时，把 TRUSTED_PROXIES 改成代理的 IP/网段（如 172.18.0.5），
+#   App 才会采信代理写入的 X-Forwarded-For；默认 none = 不信任任何代理（最安全）
+#   RATE_LIMIT_PER_MINUTE 按需调整（默认 120，0 = 关闭）
+services:
+  ipback:
+    build: .
+    image: ipback-app:latest
+    container_name: ipback
+    ports:
+      - "8080:8081"
+    environment:
+      - APP_NAME=ipback
+      - TRUSTED_PROXIES=none
+      # - RATE_LIMIT_PER_MINUTE=120
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 25s

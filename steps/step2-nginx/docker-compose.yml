@@ -1,8 +1,15 @@
 # Step 2：浏览器通过 Nginx 调用后端服务（七层反向代理）
 # healthcheck + service_healthy：保证 Nginx 启动时后端已就绪（见 README「冷启动陷阱」）
+#
+# 网络固定为 172.21.0.0/16，Nginx 固定 IP 172.21.0.100：
+# TRUSTED_PROXIES 只信任写 XFF 头的那一跳（Nginx）—— 客户端伪造 XFF 会被正确丢弃
+# （伪造实验见 README「安全模型」：换成 private 即可看到宽松信任的弱点）
 services:
   nginx:
     image: nginx:alpine
+    networks:
+      default:
+        ipv4_address: 172.21.0.100
     ports:
       - "9002:8080"
     volumes:
@@ -20,8 +27,9 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app1
+      - TRUSTED_PROXIES=172.21.0.100
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
@@ -34,9 +42,16 @@ services:
     image: ipback-app:latest
     environment:
       - APP_NAME=app2
+      - TRUSTED_PROXIES=172.21.0.100
     healthcheck:
-      test: ["CMD", "curl", "-fs", "http://localhost:8081/api/ip"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/ip"]
       interval: 2s
       timeout: 3s
       retries: 10
       start_period: 20s
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.21.0.0/16
